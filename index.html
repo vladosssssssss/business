@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Business Flow - Fixed Pro</title>
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <style>
+        body { background-color: #f1f5f9; margin: 0; overflow: hidden; font-family: -apple-system, system-ui, sans-serif; }
+        .viewport { width: 100vw; height: 100vh; position: relative; overflow: hidden; cursor: grab; touch-action: none; }
+        .viewport:active { cursor: grabbing; }
+        .canvas-container { position: absolute; transform-origin: 0 0; will-change: transform; }
+        .node-card {
+            position: absolute; width: 260px; background: white; border-radius: 14px; padding: 14px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.06); cursor: move; z-index: 10; border-width: 2px;
+            transition: transform 0.2s cubic-bezier(0, 0, 0.2, 1);
+        }
+        .node-card.selected { ring: 4px solid #3b82f6; border-color: #3b82f6; z-index: 20; }
+        .node-textarea {
+            width: 100%; border: none; outline: none; resize: none; font-size: 15px; font-weight: 600;
+            color: #1e293b; background: transparent; line-height: 1.4; display: block; overflow: hidden;
+            white-space: pre-wrap; word-wrap: break-word; cursor: text;
+        }
+        .selection-box {
+            position: fixed; border: 1px solid #3b82f6; background: rgba(59, 130, 246, 0.1);
+            pointer-events: none; z-index: 10000; display: none;
+        }
+        .svg-layer { position: absolute; top: 0; left: 0; width: 10000px; height: 10000px; pointer-events: none; z-index: 1; }
+        .io-panel { position: fixed; top: 24px; right: 24px; display: flex; gap: 10px; z-index: 1000; }
+        .io-btn {
+            background: white; padding: 10px 20px; border-radius: 12px; font-size: 13px;
+            font-weight: 700; color: #1e293b; border: 1px solid #e2e8f0;
+            box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05); transition: all 0.2s;
+        }
+        .io-btn.primary { background: #1e293b; color: white; border: none; }
+        .dropdown-menu {
+            position: absolute; top: 100%; right: 0; margin-top: 8px;
+            background: white; border-radius: 12px; min-width: 180px;
+            box-shadow: 0 10px 25px -5px rgba(0,0,0,0.1); border: 1px solid #e2e8f0;
+            overflow: hidden; display: flex; flex-direction: column;
+        }
+        .dropdown-item {
+            padding: 12px 16px; font-size: 13px; font-weight: 600; color: #475569;
+            cursor: pointer; text-align: left; transition: background 0.2s;
+            border-bottom: 1px solid #f1f5f9;
+        }
+        .dropdown-item:hover { background: #f8fafc; color: #1e293b; }
+        .zoom-controls {
+            position: fixed; bottom: 24px; left: 24px; display: flex; align-items: center;
+            gap: 8px; background: white; padding: 6px; border-radius: 12px;
+            box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1); border: 1px solid #e2e8f0; z-index: 100;
+        }
+        .zoom-btn { width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; border-radius: 8px; background: #f8fafc; font-weight: bold; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+
+        const BRANCH_COLORS = [
+            { border: '#3b82f6', bg: '#eff6ff' }, { border: '#8b5cf6', bg: '#f5f3ff' },
+            { border: '#ec4899', bg: '#fdf2f8' }, { border: '#f59e0b', bg: '#fffbeb' },
+            { border: '#10b981', bg: '#ecfdf5' }, { border: '#ef4444', bg: '#fef2f2' },
+        ];
+        const ROOT_COLOR = { border: '#1e293b', bg: '#ffffff' };
+
+        const App = () => {
+            const [nodes, setNodes] = useState(() => {
+                const saved = localStorage.getItem('flow_master_data');
+                return saved ? JSON.parse(saved) : [{ id: 'root', text: 'Центральная тема', parentId: null, offX: 0, offY: 0 }];
+            });
+
+            const [camera, setCamera] = useState({ x: window.innerWidth/4, y: window.innerHeight/3, scale: 0.8 });
+            const [isPanning, setIsPanning] = useState(false);
+            const [draggingNode, setDraggingNode] = useState(null);
+            const [selectedIds, setSelectedIds] = useState([]);
+            const [isExportOpen, setIsExportOpen] = useState(false);
+            const [isSelecting, setIsSelecting] = useState(false);
+            const [selBox, setSelBox] = useState({ x1: 0, y1: 0, x2: 0, y2: 0 });
+
+            const lastMousePos = useRef({ x: 0, y: 0 });
+            const fileInputRef = useRef(null);
+
+            useEffect(() => { localStorage.setItem('flow_master_data', JSON.stringify(nodes)); }, [nodes]);
+
+            // Удаление
+            const deleteSelectedNodes = () => {
+                const idsToDelete = selectedIds.filter(id => id !== 'root');
+                if (idsToDelete.length === 0) return;
+                setNodes(prev => {
+                    const toRemove = new Set();
+                    const findChildren = (parentId) => {
+                        prev.forEach(n => { if (n.parentId === parentId) { toRemove.add(n.id); findChildren(n.id); } });
+                    };
+                    idsToDelete.forEach(id => { toRemove.add(id); findChildren(id); });
+                    return prev.filter(n => !toRemove.has(n.id));
+                });
+                setSelectedIds([]);
+            };
+
+            useEffect(() => {
+                const handleKeyDown = (e) => {
+                    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length > 0) {
+                        if (document.activeElement.tagName !== 'TEXTAREA') deleteSelectedNodes();
+                    }
+                };
+                window.addEventListener('keydown', handleKeyDown);
+                return () => window.removeEventListener('keydown', handleKeyDown);
+            }, [selectedIds]);
+
+            // Экспорт
+            const exportJSON = (e) => {
+                e.stopPropagation();
+                const data = JSON.stringify(nodes, null, 2);
+                const blob = new Blob([data], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url; link.download = 'flow-project.json'; link.click();
+                setIsExportOpen(false);
+            };
+
+            const exportPDF = async (e) => {
+                e.stopPropagation();
+                setIsExportOpen(false);
+                const panel = document.querySelector('.io-panel');
+                const zoom = document.querySelector('.zoom-controls');
+                panel.style.display = 'none'; zoom.style.display = 'none';
+                
+                const canvas = await html2canvas(document.body, { scale: 2 });
+                const imgData = canvas.toDataURL('image/png');
+                const pdf = new jspdf.jsPDF('l', 'mm', 'a4');
+                const pdfWidth = pdf.internal.pageSize.getWidth();
+                const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
+                
+                pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
+                pdf.save('flow-map.pdf');
+                
+                panel.style.display = 'flex'; zoom.style.display = 'flex';
+            };
+
+            const getH = (text) => {
+                if (!text) return 60;
+                const charLines = Math.ceil(text.length / 25);
+                const enterLines = text.split('\n').length;
+                return Math.max(60, Math.max(charLines, enterLines) * 21 + 32);
+            };
+
+            const getBranchColor = (nodeId) => {
+                let current = nodes.find(n => n.id === nodeId);
+                if (!current || current.id === 'root') return ROOT_COLOR;
+                let rootChild = current;
+                while (rootChild.parentId && rootChild.parentId !== 'root') {
+                    rootChild = nodes.find(n => n.id === rootChild.parentId);
+                }
+                const rootChildren = nodes.filter(n => n.parentId === 'root');
+                const branchIdx = rootChildren.findIndex(n => n.id === rootChild.id);
+                return BRANCH_COLORS[branchIdx % BRANCH_COLORS.length] || ROOT_COLOR;
+            };
+
+            // Раскладка (Увеличено расстояние между блоками)
+            const layoutedNodes = useMemo(() => {
+                const stepX = 350; const results = [];
+                const getInfo = (id) => {
+                    const children = nodes.filter(n => n.parentId === id);
+                    const node = nodes.find(n => n.id === id);
+                    const h = getH(node.text);
+                    // Увеличено расстояние до 80px для зазора под меню
+                    let subtreeH = children.length === 0 ? h + 80 : Math.max(h + 80, children.reduce((acc, c) => acc + getInfo(c.id).subtreeH, 0));
+                    return { h, subtreeH };
+                };
+                const compute = (id, x, yStart) => {
+                    const node = nodes.find(n => n.id === id);
+                    if (!node) return;
+                    const children = nodes.filter(n => n.parentId === id);
+                    const info = getInfo(id);
+                    const baseY = yStart + (info.subtreeH / 2) - (info.h / 2);
+                    results.push({ ...node, posX: x + (node.offX || 0), posY: baseY + (node.offY || 0), h: info.h, colorSet: getBranchColor(node.id) });
+                    let nextY = yStart;
+                    children.forEach(c => { compute(c.id, x + stepX, nextY); nextY += getInfo(c.id).subtreeH; });
+                };
+                if (nodes.length > 0) compute('root', 0, 0);
+                return results;
+            }, [nodes]);
+
+            useEffect(() => {
+                const move = (e) => {
+                    if (isSelecting) {
+                        setSelBox(prev => ({ ...prev, x2: e.clientX, y2: e.clientY }));
+                        const left = Math.min(selBox.x1, e.clientX); const top = Math.min(selBox.y1, e.clientY);
+                        const right = Math.max(selBox.x1, e.clientX); const bottom = Math.max(selBox.y1, e.clientY);
+                        const inBox = layoutedNodes.filter(node => {
+                            const nx = node.posX * camera.scale + camera.x; const ny = node.posY * camera.scale + camera.y;
+                            const nw = 260 * camera.scale; const nh = node.h * camera.scale;
+                            return nx < right && nx + nw > left && ny < bottom && ny + nh > top;
+                        }).map(n => n.id);
+                        setSelectedIds(inBox);
+                    } else {
+                        const dx = (e.clientX - lastMousePos.current.x) / camera.scale;
+                        const dy = (e.clientY - lastMousePos.current.y) / camera.scale;
+                        if (draggingNode) setNodes(prev => prev.map(n => n.id === draggingNode ? { ...n, offX: (n.offX || 0) + dx, offY: (n.offY || 0) + dy } : n));
+                        else if (isPanning) setCamera(prev => ({ ...prev, x: prev.x + dx * camera.scale, y: prev.y + dy * camera.scale }));
+                    }
+                    lastMousePos.current = { x: e.clientX, y: e.clientY };
+                };
+                const up = () => { setIsPanning(false); setDraggingNode(null); setIsSelecting(false); };
+                window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+                return () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+            }, [isPanning, draggingNode, camera, isSelecting, selBox, layoutedNodes]);
+
+            return (
+                <div className="viewport" 
+                    onMouseDown={(e) => {
+                        lastMousePos.current = { x: e.clientX, y: e.clientY };
+                        if (e.target.classList.contains('viewport')) {
+                            if (e.shiftKey) { setIsSelecting(true); setSelBox({ x1: e.clientX, y1: e.clientY, x2: e.clientX, y2: e.clientY }); }
+                            else { setIsPanning(true); setSelectedIds([]); }
+                            setIsExportOpen(false);
+                        }
+                    }}
+                    onWheel={(e) => setCamera(prev => ({ ...prev, scale: Math.min(Math.max(prev.scale * (e.deltaY < 0 ? 1.05 : 0.95), 0.2), 2) }))}>
+                    
+                    {isSelecting && (
+                        <div className="selection-box" style={{ 
+                            display: 'block', left: Math.min(selBox.x1, selBox.x2), top: Math.min(selBox.y1, selBox.y2), 
+                            width: Math.abs(selBox.x2 - selBox.x1), height: Math.abs(selBox.y2 - selBox.y1) 
+                        }} />
+                    )}
+
+                    <div className="io-panel">
+                        <input type="file" ref={fileInputRef} className="hidden" accept=".json" onChange={(e) => {
+                            const file = e.target.files[0];
+                            if (!file) return;
+                            const reader = new FileReader();
+                            reader.onload = (ev) => { setNodes(JSON.parse(ev.target.result)); setSelectedIds([]); };
+                            reader.readAsText(file);
+                            e.target.value = null;
+                        }} />
+                        <button className="io-btn" onClick={() => fileInputRef.current.click()}>ОТКРЫТЬ</button>
+                        <div className="relative">
+                            <button className="io-btn primary" onClick={() => setIsExportOpen(!isExportOpen)}>СКАЧАТЬ {isExportOpen ? '▴' : '▾'}</button>
+                            {isExportOpen && (
+                                <div className="dropdown-menu">
+                                    <div className="dropdown-item" onClick={exportJSON}>Проект (.JSON)</div>
+                                    <div className="dropdown-item" onClick={exportPDF}>Документ (.PDF)</div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <div className="zoom-controls">
+                        <span className="text-[10px] text-slate-400 mr-2">SHIFT + ТЯНУТЬ = ВЫБОР</span>
+                        <button className="zoom-btn" onClick={() => setCamera(p => ({...p, scale: Math.max(p.scale*0.8, 0.2)}))}>−</button>
+                        <span className="text-[11px] font-bold text-slate-500 w-10 text-center">{Math.round(camera.scale * 100)}%</span>
+                        <button className="zoom-btn" onClick={() => setCamera(p => ({...p, scale: Math.min(p.scale*1.2, 2)}))}>+</button>
+                    </div>
+
+                    <div className="canvas-container" style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.scale})` }}>
+                        <svg className="svg-layer">
+                            {layoutedNodes.map(node => {
+                                if (!node.parentId) return null;
+                                const p = layoutedNodes.find(n => n.id === node.parentId);
+                                const x1 = p.posX + 260, y1 = p.posY + (p.h/2), x2 = node.posX, y2 = node.posY + (node.h/2);
+                                const cp = x1 + (x2 - x1) * 0.5;
+                                return <path key={node.id} d={`M ${x1} ${y1} C ${cp} ${y1}, ${cp} ${y2}, ${x2} ${y2}`} stroke={node.colorSet.border} strokeWidth="2" fill="none" opacity="0.4" />;
+                            })}
+                        </svg>
+
+                        {layoutedNodes.map(node => (
+                            <div key={node.id} 
+                                className={`node-card ${selectedIds.includes(node.id) ? 'ring-4 ring-blue-400 border-blue-400' : ''}`}
+                                style={{ transform: `translate(${node.posX}px, ${node.posY}px)`, borderColor: node.colorSet.border, backgroundColor: node.colorSet.bg, transition: isPanning || draggingNode || isSelecting ? 'none' : 'transform 0.2s' }}
+                                onMouseDown={(e) => { 
+                                    e.stopPropagation(); 
+                                    if (!e.shiftKey && !selectedIds.includes(node.id)) setSelectedIds([node.id]);
+                                    setDraggingNode(node.id); 
+                                    lastMousePos.current = { x: e.clientX, y: e.clientY }; 
+                                }}>
+                                <textarea className="node-textarea" value={node.text} style={{ height: `${node.h - 28}px` }} onMouseDown={(e) => e.stopPropagation()}
+                                    onChange={(e) => setNodes(nodes.map(n => n.id === node.id ? {...n, text: e.target.value} : n))} placeholder="..." />
+                                
+                                {selectedIds.length === 1 && selectedIds[0] === node.id && (
+                                    <div className="absolute -bottom-12 left-0 flex gap-2">
+                                        <button className="bg-slate-900 text-white text-[10px] font-bold px-3 py-2 rounded-lg"
+                                            onMouseDown={(e) => { 
+                                                e.stopPropagation(); const nid = Date.now().toString();
+                                                setNodes([...nodes, { id: nid, text: '', parentId: node.id, offX: 0, offY: 0 }]);
+                                                setSelectedIds([nid]);
+                                            }}>+ ПОДПУНКТ</button>
+                                        {node.id !== 'root' && (
+                                            <button className="bg-white border text-red-500 text-[10px] font-bold px-3 py-2 rounded-lg"
+                                                onMouseDown={(e) => { e.stopPropagation(); deleteSelectedNodes(); }}>УДАЛИТЬ</button>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        };
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+</body>
+</html>
